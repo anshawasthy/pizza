@@ -26,10 +26,16 @@ It is a native Swift/AppKit app: **a ~3.5 MB download**, no Electron, no browser
 ## Features
 
 - **Tabs of real shells.** Your own login shell (`$SHELL`), so PATH and config match Terminal.app.
+  `⌘T` opens the new slice **in the folder you're working in**.
 - **See them all together.** One at a time, **Grid**, **Side by Side** or **Stacked** (`⌘G` toggles).
 - **Resize slices.** Drag the gap between terminals. Double-click a gap, or *Equal Sizes*, to even them out.
-- **Activity dot.** A tab's dot pulses when its terminal prints something while you're elsewhere — handy for
-  spotting which agent just finished.
+- **Activity dot.** A tab's dot pulses when its terminal prints something while you're elsewhere.
+- **Done alerts.** When a slice you're not looking at works for a while and then goes quiet — an agent that
+  finished, or is waiting for you — it gets a **✓**, the Dock icon shows a count, and macOS shows a notification.
+  Click it to jump to that slice. The terminal bell and notifications that programs send (OSC 9/777) do the same.
+- **Type into all slices.** `⇧⌘B` or **⇶ all**: what you type goes to every slice at once (every slice gets a
+  highlighted border so you can't forget it's on). Paste too.
+- **Find.** `⌘F` searches a slice's output and scrollback; `⌥⌘G` / `⇧⌥⌘G` for next / previous.
 - **Folder picker for `cd`.** Type `cd ` and a list of folders opens under the cursor:
   - `↑` `↓` choose · `Tab` fills in the name (keep going deeper) · `Return` or click goes there · `Esc` hides
   - Or press `⌘O` / **↳ folder** to choose a folder in the standard Mac dialog.
@@ -56,11 +62,13 @@ Requires macOS 13 or later on an Apple silicon Mac (M1 or newer). Intel Macs: bu
 
 | Keys | Action |
 | --- | --- |
-| `⌘T` / `⌘W` | New tab / close tab |
+| `⌘T` / `⌘W` | New tab (in the current folder) / close tab |
 | `⌘1` … `⌘9` | Go to tab |
 | `⌘]` / `⌘[` | Next / previous tab |
 | `⌘G` | All together ↔ one at a time |
 | `⌘O` | Go to folder… |
+| `⇧⌘B` | Type into all slices on / off |
+| `⌘F` · `⌥⌘G` · `⇧⌥⌘G` | Find · next · previous |
 | `⇧⌘R` | Rename tab |
 | `⌘+` / `⌘-` | Bigger / smaller text |
 | `⌘C` / `⌘V` | Copy / paste |

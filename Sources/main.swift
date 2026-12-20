@@ -1,6 +1,7 @@
 // Pizza: many real shells in one native window, shown one at a time or all together.
 import AppKit
 import SwiftTerm
+import UserNotifications
 
 // MARK: - Style (colors, font, cursor), saved between launches
 
@@ -73,6 +74,25 @@ extension NSColor {
 }
 
 let selfTesting = CommandLine.arguments.contains("--selftest")
+
+extension Pizza: UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
+                                            withCompletionHandler done: @escaping () -> Void) {
+        let id = r.notification.request.content.userInfo["tab"] as? String
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                NSApp.activate(ignoringOtherApps: true)
+                if let tab = self.tabs.first(where: { $0.id == id }) { self.select(tab) }
+            }
+        }
+        done()
+    }
+    // show the banner even while Pizza is in front: the slice that finished isn't the one you're looking at
+    nonisolated func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
+                                            withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
+    }
+}
 let tabColors = ["#ff6b35", "#ffd166", "#06d6a0", "#4cc9f0", "#b388ff", "#ff5d8f"].map(NSColor.init(hex:))
 
 // MARK: - One terminal
@@ -164,6 +184,27 @@ final class Tab: NSObject, LocalProcessTerminalViewDelegate {
     var name: String { didSet { button.label.stringValue = name; pane.title.stringValue = name; button.setAccessibilityLabel(name) } }
     var color: NSColor { didSet { button.color = color; pane.color = color } }
     var activity = false { didSet { button.activity = activity } }
+    let id = UUID().uuidString
+    /// Finished (or asking for you) while you were elsewhere: a ✓ on the tab until you look at it.
+    var done = false { didSet { button.done = done; if done != oldValue { onDoneChange() } } }
+    var onDoneChange: () -> Void = {}
+    /// Something in the slice wants you: the bell, or a desktop notification the program sent (OSC 9/777).
+    var onAttention: (String) -> Void = { _ in }
+
+    // "done" = it printed for a while, then went quiet
+    static let quietAfter: TimeInterval = 3, minWork: TimeInterval = 5
+    private(set) var busySince: Date?
+    private(set) var lastOutput = Date.distantPast
+    func noteOutput(at now: Date = Date()) {
+        if busySince == nil { busySince = now }
+        lastOutput = now
+    }
+    /// True once, when a slice that worked at least `minWork` seconds has been quiet for `quietAfter`.
+    func checkQuiet(now: Date = Date()) -> Bool {
+        guard let start = busySince, now.timeIntervalSince(lastOutput) >= Tab.quietAfter else { return false }
+        busySince = nil
+        return lastOutput.timeIntervalSince(start) >= Tab.minWork
+    }
 
     init(name: String, color: NSColor) {
         self.name = name
@@ -241,6 +282,13 @@ final class Tab: NSObject, LocalProcessTerminalViewDelegate {
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func bellRang(source: LocalProcessTerminalView, style: BellStyle) {
+        DispatchQueue.main.async { self.onAttention("rang the bell — it may need you") }
+    }
+    func notificationPosted(source: LocalProcessTerminalView, title: String, body: String) {
+        let text = [title, body].filter { !$0.isEmpty }.joined(separator: ": ")
+        DispatchQueue.main.async { self.onAttention(text.isEmpty ? "wants your attention" : String(text.prefix(200))) }
+    }
 }
 
 // MARK: - Views
@@ -254,6 +302,8 @@ final class TabButton: NSView {
     var color = NSColor.orange { didSet { dot.layer?.backgroundColor = color.cgColor; updateLook() } }
     var active = false { didSet { updateLook() } }
     var activity = false { didSet { updateActivity() } }
+    var done = false { didSet { check.isHidden = !done; setAccessibilityHelp(done ? "finished" : nil) } }
+    private let check = NSTextField(labelWithString: "✓")
     private let underline = NSView()
     private var soft = NSColor.gray
 
@@ -270,7 +320,9 @@ final class TabButton: NSView {
         close.target = self
         close.action = #selector(closeClicked)
         close.setAccessibilityLabel("Close tab")
-        let row = NSStackView(views: [dot, label, close])
+        check.isHidden = true
+        check.toolTip = "Finished while you were away"
+        let row = NSStackView(views: [dot, label, check, close])
         row.spacing = 6
         row.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 4)
         for v in [row, underline] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
@@ -296,6 +348,8 @@ final class TabButton: NSView {
         label.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         label.textColor = NSColor(hex: s.fg)
         close.contentTintColor = NSColor(hex: s.fg)
+        check.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+        check.textColor = NSColor(hex: s.accent)
         close.attributedTitle = NSAttributedString(string: "×", attributes: [.foregroundColor: NSColor(hex: s.fg), .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)])
         soft = NSColor(hex: s.fg).withAlphaComponent(0.08)
         updateLook()
@@ -336,7 +390,8 @@ final class Pane: NSView {
     var color = NSColor.orange { didSet { stripe.layer?.backgroundColor = color.cgColor; updateBorder() } }
     var active = false { didSet { updateBorder(); title.alphaValue = active ? 1 : 0.65 } }
     var onFocus: () -> Void = {}
-    private var line = NSColor.gray
+    var broadcasting = false { didSet { updateBorder() } }
+    private var line = NSColor.gray, accent = NSColor.orange
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -370,11 +425,13 @@ final class Pane: NSView {
         title.textColor = NSColor(hex: s.fg)
         header.layer?.backgroundColor = NSColor(hex: s.fg).withAlphaComponent(0.06).cgColor
         line = NSColor(hex: s.fg).withAlphaComponent(0.14)
+        accent = NSColor(hex: s.accent)
         updateBorder()
     }
     private func updateBorder() {
-        layer?.borderWidth = showsHeader ? 1 : 0
-        layer?.borderColor = (active ? color : line).cgColor
+        // while typing goes to every slice, every slice says so
+        layer?.borderWidth = broadcasting ? 2 : showsHeader ? 1 : 0
+        layer?.borderColor = (broadcasting ? accent : active ? color : line).cgColor
     }
 
     override func layout() {
@@ -585,6 +642,8 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
     let tabStack = NSStackView()
     let gridButton = NSButton(title: "▦ layout", target: nil, action: nil)
     let folderButton = NSButton(title: "↳ folder", target: nil, action: nil)
+    let broadcastButton = NSButton(title: "⇶ all", target: nil, action: nil)
+    var broadcast = false
     let styleButton = NSButton(title: "◐ style", target: nil, action: nil)
     let addButton = NSButton(title: "+", target: nil, action: nil)
     var tabs: [Tab] = []
@@ -619,13 +678,14 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
         barButton(addButton, #selector(newTab), "New tab (⌘T)")
         barButton(gridButton, #selector(showLayoutMenu), "Layout and sizes: all together, side by side, stacked (⌘G toggles)")
         barButton(folderButton, #selector(goToFolder), "Pick a folder to cd into (⌘O)")
+        barButton(broadcastButton, #selector(toggleBroadcast), "Type into all slices at once (⇧⌘B)")
         barButton(styleButton, #selector(showStyleMenu), "Colors & font")
         tabStack.spacing = 2
         tabStack.setHuggingPriority(.defaultHigh, for: .horizontal)
         tabStack.setClippingResistancePriority(.defaultLow, for: .horizontal) // shortcut: extra tabs clip off the bar; add scrolling if people run 15+ tabs
         let spacer = BarView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        let row = NSStackView(views: [tabStack, addButton, spacer, folderButton, gridButton, styleButton])
+        let row = NSStackView(views: [tabStack, addButton, spacer, broadcastButton, folderButton, gridButton, styleButton])
         row.spacing = 4
         row.edgeInsets = NSEdgeInsets(top: 0, left: 78, bottom: 0, right: 8) // room for the window buttons
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -637,6 +697,7 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
 
         NSApp.mainMenu = buildMenu()
         watchInput()
+        watchForDone()
         applyStyle()
         if selfTesting || !restore(Session.load()) { newTab() } // the test never touches your saved session
         if selfTesting {
@@ -657,7 +718,8 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
 
     // MARK: tabs
 
-    @objc func newTab() { addTab() }
+    /// ⌘T: a new slice in the folder you're working in.
+    @objc func newTab() { addTab(folder: active?.cwd) }
 
     @discardableResult
     func addTab(name: String? = nil, color: NSColor? = nil, folder: String? = nil) -> Tab {
@@ -669,8 +731,14 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
         tab.button.onClose = { [weak self, weak tab] in tab.map { self?.close($0) } }
         tab.pane.onFocus = tab.button.onSelect
         tab.term.setProcessOutputHandler { [weak self, weak tab] in
-            DispatchQueue.main.async { if let tab, tab !== self?.active, !tab.activity { tab.activity = true } }
+            DispatchQueue.main.async {
+                guard let tab else { return }
+                tab.noteOutput()
+                if tab !== self?.active, !tab.activity { tab.activity = true }
+            }
         }
+        tab.onAttention = { [weak self, weak tab] text in tab.map { self?.attention($0, text) } }
+        tab.onDoneChange = { [weak self] in self?.updateBadge() }
         tab.apply(style)
         tabs.append(tab)
         tabStack.addArrangedSubview(tab.button)
@@ -689,6 +757,8 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
             t.pane.active = t === tab
         }
         tab.activity = false
+        tab.done = false
+        tab.pane.broadcasting = broadcast
         panes.active = tab.pane
         window.makeFirstResponder(tab.term)
     }
@@ -804,6 +874,13 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
             default: break
             }
         }
+        if broadcast {
+            // the active slice gets the key as usual; every other live slice gets the same key
+            for t in tabs where t !== tab && !t.term.dead {
+                if !mods.contains(.command) { t.term.keyDown(with: e) }
+                else if e.charactersIgnoringModifiers == "v" { t.term.paste(self) }
+            }
+        }
         if mods.contains(.command) {
             if e.charactersIgnoringModifiers == "v" { tab.term.track("\u{1b}") } // pasted text is unknown: stop guessing
         } else if let chars = e.characters {
@@ -812,6 +889,52 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
         }
         return false
     }
+    // MARK: type into all slices
+
+    @objc func toggleBroadcast() {
+        broadcast.toggle()
+        for t in tabs { t.pane.broadcasting = broadcast }
+        applyStyle()
+    }
+
+    // MARK: done alerts
+
+    /// Every second: a slice that worked and then went quiet is probably an agent that finished or is waiting.
+    func watchForDone() {
+        if Bundle.main.bundleIdentifier != nil, !selfTesting { UNUserNotificationCenter.current().delegate = self }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for t in self.tabs where t.checkQuiet() { self.attention(t, "finished — it went quiet after working") }
+            }
+        }
+    }
+
+    /// Only for slices you aren't looking at (or when Pizza is in the background).
+    func attention(_ tab: Tab, _ text: String) {
+        guard tab !== active || !NSApp.isActive, tabs.contains(tab) else { return }
+        tab.done = true
+        if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) } // bounces the Dock icon once
+        // macOS notifications need the app bundle (not a bare `swift run` binary); the test never posts real ones
+        guard Bundle.main.bundleIdentifier != nil, !selfTesting else { return }
+        let center = UNUserNotificationCenter.current()
+        let id = tab.id, title = "🍕 " + tab.name
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let c = UNMutableNotificationContent()
+            c.title = title
+            c.body = text
+            c.sound = .default
+            c.userInfo = ["tab": id]
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+        }
+    }
+
+    func updateBadge() {
+        let n = tabs.filter(\.done).count
+        NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+    }
+
     @objc func closeActive() { active.map(close) }
     @objc func renameActive() { active.map(rename) }
     @objc func recolorActive() { active.map { pickColor(.tab($0)) } }
@@ -830,9 +953,11 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
         let bg = NSColor(hex: style.bg), fg = NSColor(hex: style.fg)
         window.backgroundColor = bg
         window.appearance = NSAppearance(named: bg.isDark ? .darkAqua : .aqua)
-        for b in [addButton, folderButton, gridButton, styleButton] {
+        broadcastButton.title = broadcast ? "⇶ typing into all" : "⇶ all"
+        for b in [addButton, broadcastButton, folderButton, gridButton, styleButton] {
+            let lit = (b === gridButton && panes.mode != .single) || (b === broadcastButton && broadcast)
             b.attributedTitle = NSAttributedString(string: b.title, attributes: [
-                .foregroundColor: b === gridButton && panes.mode != .single ? NSColor(hex: style.accent) : fg,
+                .foregroundColor: lit ? NSColor(hex: style.accent) : fg,
                 .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)])
         }
         for t in tabs { t.apply(style) }
@@ -924,6 +1049,12 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
             i.target = target
             return i
         }
+        // the terminal itself handles these (its find bar), through the responder chain
+        func finder(_ t: String, _ a: NSTextFinder.Action, _ k: String, _ mods: NSEvent.ModifierFlags) -> NSMenuItem {
+            let i = item(t, #selector(NSResponder.performTextFinderAction(_:)), k, mods)
+            i.tag = a.rawValue
+            return i
+        }
         top("Pizza", [
             item("About Pizza", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             .separator(),
@@ -936,6 +1067,10 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
             item("Copy", #selector(NSText.copy(_:)), "c"),
             item("Paste", #selector(NSText.paste(_:)), "v"),
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
+            .separator(),
+            finder("Find…", .showFindInterface, "f", .command),
+            finder("Find Next", .nextMatch, "g", [.command, .option]),
+            finder("Find Previous", .previousMatch, "g", [.command, .option, .shift]),
         ])
         let goTo = NSMenu()
         for n in 1...9 { let i = item("Tab \(n)", #selector(goToTab(_:)), "\(n)", target: self); i.tag = n - 1; goTo.addItem(i) }
@@ -951,6 +1086,7 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
             item("Show All Together", #selector(toggleGrid), "g", target: self),
             layoutItem,
             item("Go to Folder…", #selector(goToFolder), "o", target: self),
+            item("Type into All Slices", #selector(toggleBroadcast), "b", [.command, .shift], target: self),
             item("Next Tab", #selector(nextTab), "]", target: self),
             item("Previous Tab", #selector(prevTab), "[", target: self),
             goItem,
@@ -968,6 +1104,7 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(toggleGrid): item.state = panes.mode != .single ? .on : .off
+        case #selector(toggleBroadcast): item.state = broadcast ? .on : .off
         case #selector(chooseLayout(_:)): item.state = item.tag == panes.mode.rawValue ? .on : .off
         case #selector(usePreset(_:)): let p = Style.themes[item.tag].1; item.state = p.bg == style.bg && p.fg == style.fg && p.accent == style.accent ? .on : .off
         case #selector(useFont(_:)): item.state = item.title == style.font ? .on : .off
@@ -1079,6 +1216,36 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
         if frames.contains(where: { $0.isEmpty }) || tabs.contains(where: { $0.pane.isHidden }) { fail("grid layout \(frames)") }
         for i in 0..<frames.count { for j in i + 1..<frames.count where frames[i].intersects(frames[j]) { fail("panes overlap") } }
 
+        // done detection: a long burst then quiet fires once; a short blip never does
+        let probe = Tab(name: "probe", color: .red), t0 = Date()
+        probe.noteOutput(at: t0); probe.noteOutput(at: t0 + 6)
+        if probe.checkQuiet(now: t0 + 7) { fail("done before it went quiet") }
+        if !probe.checkQuiet(now: t0 + 9.5) || probe.checkQuiet(now: t0 + 20) { fail("done should fire exactly once") }
+        probe.noteOutput(at: t0 + 30); probe.noteOutput(at: t0 + 31)
+        if probe.checkQuiet(now: t0 + 40) { fail("a short burst is not work") }
+        // a background slice wanting attention: ✓ + Dock badge, cleared by looking at it
+        select(tabs[0])
+        attention(tabs[1], "test")
+        if !tabs[1].done || NSApp.dockTile.badgeLabel != "1" { fail("attention mark") }
+        attention(tabs[0], "test")
+        if tabs[0].done && NSApp.isActive { fail("the slice you're looking at got marked") }
+        select(tabs[1])
+        if tabs[1].done || NSApp.dockTile.badgeLabel != (tabs[0].done ? "1" : nil) { fail("looking at a slice should clear its mark") }
+        select(tabs[0])
+        if tabs[0].done || NSApp.dockTile.badgeLabel != nil { fail("badge should clear") }
+        tabs[2].bellRang(source: tabs[2].term, style: BellStyle.allCases.first!)
+
+        // find: ⌘F's command opens the terminal's find bar
+        let findItem = NSMenuItem(title: "Find", action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: "")
+        findItem.tag = NSTextFinder.Action.showFindInterface.rawValue
+        let hasFindBar = { self.tabs[0].term.subviews.contains { !$0.isHidden && String(describing: type(of: $0)).contains("Find") } }
+        tabs[0].term.performTextFinderAction(findItem)
+        if !hasFindBar() { fail("find bar did not open") }
+        findItem.tag = NSTextFinder.Action.hideFindInterface.rawValue
+        tabs[0].term.performTextFinderAction(findItem)
+        if hasFindBar() { fail("find bar did not close") }
+        if !(NSApp.mainMenu?.items.contains { $0.submenu?.items.contains { $0.title == "Find…" && $0.keyEquivalent == "f" } == true } ?? false) { fail("no ⌘F menu item") }
+
         // session: saved state comes back, and a restored tab starts in its saved folder
         tabs[1].name = "agent"
         tabs[1].color = NSColor(hex: "#123456")
@@ -1142,8 +1309,27 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
                                 let got = tabs[0].cwd.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
                                 if got != want { term.selectAll(); fail("Return should cd into \(want), shell is in \(got ?? "nil")\nSCREEN:\n\((term.getSelection() ?? "").suffix(600))") }
                                 if !list.isHidden { fail("list still open after cd") }
-                                term.type("\u{15}echo pizza-$((6*7))\r")
-                                waitForEcho()
+                                if !tabs[2].done { fail("the bell did not mark its slice") }
+                                // ⌘T from a slice in ~/<first> opens the new slice there too
+                                newTab()
+                                let fresh = tabs.last!
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
+                                    let freshDir = fresh.cwd.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+                                    if freshDir != want { fail("new tab opened in \(freshDir ?? "nil"), not \(want)") }
+                                    // type into all slices: `cd /` + Return, typed once, lands in every shell
+                                    select(tabs[0])
+                                    toggleBroadcast()
+                                    if tabs.contains(where: { !$0.pane.broadcasting }) { fail("broadcast border missing") }
+                                    for (c, code) in [("c", UInt16(0)), ("d", 0), (" ", 0), ("/", 0), ("\r", 36)] { key(c, code) }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+                                        let missed = tabs.filter { $0.cwd != "/" }.map(\.name)
+                                        if !missed.isEmpty { fail("broadcast missed: \(missed)") }
+                                        toggleBroadcast()
+                                        if tabs.contains(where: { $0.pane.broadcasting }) { fail("broadcast did not turn off") }
+                                        term.type("\u{15}echo pizza-$((6*7))\r")
+                                        waitForEcho()
+                                    }
+                                }
                             }
                         }
                     }
