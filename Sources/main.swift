@@ -123,15 +123,23 @@ enum Folders {
         if !base.hasPrefix("/") { base = cwd + "/" + base }
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: base)) ?? []).filter { n in
             var isDir: ObjCBool = false
-            return (typed.hasPrefix(".") || !n.hasPrefix(".")) && n.lowercased().hasPrefix(typed)
+            return isSafe(n) && (typed.hasPrefix(".") || !n.hasPrefix(".")) && n.lowercased().hasPrefix(typed)
                 && FileManager.default.fileExists(atPath: base + "/" + n, isDirectory: &isDir) && isDir.boolValue
         }
         return (typedRaw.count, names.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
     }
 
-    static func escape(_ s: String) -> String {
-        String(s.flatMap { " '\"\\$`!&*()[]{};<>?|#~".contains($0) ? ["\\", $0] : [$0] })
+    /// Names Pizza may type into a shell. A newline or other control character in a folder name would act
+    /// like a keypress (Enter, ^C, an escape sequence) and could run whatever follows it, so such names are never typed.
+    static func isSafe(_ s: String) -> Bool {
+        !s.unicodeScalars.contains { $0.value < 32 || $0.value == 127 || (0x80...0x9F).contains($0.value) }
     }
+    /// Backslash-escapes shell-special characters, the way you'd type a name by hand. Only for `isSafe` names.
+    static func escape(_ s: String) -> String {
+        String(s.flatMap { " '\"\\$`!&*()[]{};<>?|#~^=".contains($0) ? ["\\", $0] : [$0] })
+    }
+    /// Single-quotes a whole path for the shell: nothing inside is special. Only for `isSafe` paths.
+    static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
     static func unescape(_ s: String) -> String {
         var out = "", esc = false
         for c in s { if !esc && c == "\\" { esc = true } else { out.append(c); esc = false } }
@@ -747,7 +755,14 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
         panel.directoryURL = tab.cwd.map { URL(fileURLWithPath: $0) }
         panel.beginSheetModal(for: window) { [weak self] r in
             guard r == .OK, let url = panel.url else { return }
-            tab.term.type("\u{15}cd " + Folders.escape(url.path) + "\r") // ^U first clears anything half-typed
+            guard Folders.isSafe(url.path) else {
+                let a = NSAlert()
+                a.messageText = "Pizza won't cd into this folder"
+                a.informativeText = "Its path contains a control character (like a line break), which a shell would treat as a keypress."
+                a.runModal()
+                return
+            }
+            tab.term.type("\u{15}cd " + Folders.quote(url.path) + "\r") // ^U first clears anything half-typed
             self?.select(tab)
         }
     }
@@ -1037,7 +1052,13 @@ final class Pizza: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItem
         if names("cd alpha/") != ["inner"] || names("cd Alpha\\ T") != ["Alpha Two"] { fail("suggest nested/escaped") }
         if Folders.suggest(line: "cd Alpha\\ T", cwd: tmp)?.delete != 8 { fail("delete count") }
         if names("ls al") != ["<nil>"] { fail("non-cd line") }
-        if Folders.escape("Alpha Two") != "Alpha\\ Two" { fail("escape") }
+        if Folders.escape("Alpha Two") != "Alpha\\ Two" || Folders.escape("a^b=c") != "a\\^b\\=c" { fail("escape") }
+        if Folders.quote("it's here") != "'it'\\''s here'" { fail("quote") }
+        // a folder name with a line break must never be offered: typing it would run what follows the break
+        let evil = "alpha\ntouch \(tmp)/PWNED"
+        if (try? FileManager.default.createDirectory(atPath: tmp + "/" + evil, withIntermediateDirectories: false)) != nil,
+           names("cd al").contains(evil) { fail("unsafe folder name offered") }
+        if Folders.isSafe("ok name") == false || Folders.isSafe("bad\u{1b}[31m") || Folders.isSafe("bad\u{9b}x") { fail("isSafe") }
         if Folders.cwd(of: getpid()) != FileManager.default.currentDirectoryPath { fail("cwd of pid") }
 
         // resizing: side by side, drag the first gap 100pt right
