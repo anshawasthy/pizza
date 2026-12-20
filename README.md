@@ -21,7 +21,7 @@ Multi-agent work means many terminals at once: one agent planning, one coding, o
 Pizza puts them all in one window, lets you see every slice together, and tells you when a slice you're not
 looking at did something.
 
-It is a native Swift/AppKit app: **a ~6 MB download**, no Electron, no browser engine, no Node.
+It is a native Swift/AppKit app: **a ~3.5 MB download**, no Electron, no browser engine, no Node.
 
 ## Features
 
@@ -50,7 +50,7 @@ It is a native Swift/AppKit app: **a ~6 MB download**, no Electron, no browser e
 
    Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Pizza.app`
 
-Requires macOS 13 or later.
+Requires macOS 13 or later on an Apple silicon Mac (M1 or newer). Intel Macs: build from source.
 
 ## Shortcuts
 
