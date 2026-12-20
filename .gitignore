@@ -1,0 +1,5 @@
+.build/
+Pizza.app/
+*.zip
+.DS_Store
+.swiftpm/
